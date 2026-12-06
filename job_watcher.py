@@ -3,13 +3,13 @@ import json
 import os
 import time
 from bs4 import BeautifulSoup
-from datetime import datetime
+from datetime import datetime, timezone
 import re
 import psycopg2
 from psycopg2.extras import execute_values
 
 # ============================================================
-#  CONFIG — all values come from Railway environment variables
+#  CONFIG — set these as GitHub Actions secrets
 # ============================================================
 TELEGRAM_TOKEN   = os.environ.get("TELEGRAM_TOKEN", "")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
@@ -25,27 +25,15 @@ KEYWORDS_REQUIRED = [
     "asp.net", "asp .net", "entity framework", "ef core"
 ]
 
-# Job titles we care about — anything else is skipped immediately
+# Job titles we care about
 TITLE_KEYWORDS = [
-    "developer",
-    "engineer",
-    "specialist",
-    "architect",
-    "programmer",
-    "analyst",
-    "consultant",
-    "lead",
-    "officer",
-    "technician",
-    "application",
-    "software",
-    "backend",
-    "fullstack",
-    "full stack",
-    "full-stack",
+    "developer", "engineer", "specialist", "architect",
+    "programmer", "analyst", "consultant", "lead",
+    "officer", "technician", "application", "software",
+    "backend", "fullstack", "full stack", "full-stack",
 ]
 
-# Words in the title that flag a posting as an internship — skip these
+# Skip internships
 INTERNSHIP_KEYWORDS = ["intern", "internship", "training", "trainee", "graduate"]
 
 # Search terms sent to LinkedIn
@@ -62,14 +50,14 @@ SEARCH_TERMS = [
     "software specialist",
 ]
 
-# ── Blocked companies (exact match, lowercase) ───────────────
+# Blocked companies (exact match, lowercase)
 BLOCKED_COMPANIES = {
     "bairesdev",
     "micro1",
     "jobs ai",
 }
 
-# ── Blocked description phrases ──────────────────────────────
+# Blocked description phrases
 BLOCKED_DESCRIPTION_PHRASES = [
     "joveo",
     "recruitment advertising platform",
@@ -78,29 +66,12 @@ BLOCKED_DESCRIPTION_PHRASES = [
     "jobs-ai",
 ]
 
-# ── Egypt location validation ─────────────────────────────────
-# LinkedIn's guest API now injects promoted/sponsored listings regardless
-# of the location parameter — these terms guard against that.
+# Egypt location validation
 EGYPT_LOCATION_TERMS = [
-    "egypt",
-    "cairo",
-    "giza",
-    "alexandria",
-    "heliopolis",
-    "nasr city",
-    "new cairo",
-    "6th of october",
-    "sixth of october",
-    "zamalek",
-    "maadi",
-    "obour",
-    "dokki",
-    "mohandessin",
-    "agouza",
-    "mansoura",
-    "tanta",
-    "suez",
-    "ismailia",
+    "egypt", "cairo", "giza", "alexandria", "heliopolis",
+    "nasr city", "new cairo", "6th of october", "sixth of october",
+    "zamalek", "maadi", "obour", "dokki", "mohandessin",
+    "agouza", "mansoura", "tanta", "suez", "ismailia",
 ]
 
 HEADERS = {
@@ -111,26 +82,40 @@ HEADERS = {
     )
 }
 
-# ── Neon persistence ─────────────────────────────────────────
+# ── Neon persistence ──────────────────────────────────────────
 
 def get_db():
     return psycopg2.connect(DATABASE_URL)
 
 
-def ensure_table():
+def ensure_tables():
     with get_db() as conn:
         with conn.cursor() as cur:
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS seen_jobs (
-                    job_id TEXT PRIMARY KEY,
+                    job_id  TEXT PRIMARY KEY,
                     seen_at TIMESTAMPTZ DEFAULT NOW()
                 )
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS watcher_stats (
+                    id             INT PRIMARY KEY DEFAULT 1,
+                    last_run       TIMESTAMPTZ,
+                    jobs_checked   INT DEFAULT 0,
+                    jobs_notified  INT DEFAULT 0,
+                    total_runs     INT DEFAULT 0
+                )
+            """)
+            # Ensure the single stats row exists
+            cur.execute("""
+                INSERT INTO watcher_stats (id) VALUES (1)
+                ON CONFLICT DO NOTHING
             """)
         conn.commit()
 
 
 def load_seen_jobs():
-    ensure_table()
+    ensure_tables()
     with get_db() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT job_id FROM seen_jobs")
@@ -138,7 +123,6 @@ def load_seen_jobs():
 
 
 def save_seen_jobs(new_ids):
-    """Inserts only the new job IDs; existing ones are ignored via ON CONFLICT."""
     if not new_ids:
         return
     with get_db() as conn:
@@ -151,6 +135,35 @@ def save_seen_jobs(new_ids):
         conn.commit()
     print(f"  [Neon] {len(new_ids)} job ID(s) saved ✅")
 
+
+def load_stats():
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT last_run, jobs_checked, jobs_notified, total_runs
+                FROM watcher_stats WHERE id = 1
+            """)
+            row = cur.fetchone()
+            return {
+                "last_run"      : row[0],
+                "jobs_checked"  : row[1],
+                "jobs_notified" : row[2],
+                "total_runs"    : row[3],
+            }
+
+
+def save_stats(jobs_checked, jobs_notified):
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                UPDATE watcher_stats SET
+                    last_run      = NOW(),
+                    jobs_checked  = jobs_checked  + %s,
+                    jobs_notified = jobs_notified + %s,
+                    total_runs    = total_runs    + 1
+                WHERE id = 1
+            """, (jobs_checked, jobs_notified))
+        conn.commit()
 
 
 # ── Telegram ──────────────────────────────────────────────────
@@ -168,6 +181,66 @@ def send_telegram(message, chat_id=None):
         r.raise_for_status()
     except Exception as e:
         print(f"[Telegram error] {e}")
+
+
+def handle_telegram_commands():
+    """
+    Non-blocking check for pending Telegram commands.
+    Runs at the start of each GitHub Actions run (timeout=0 = instant).
+    Responds to /status with live stats from Neon.
+    """
+    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getUpdates"
+    try:
+        r = requests.get(url, params={"timeout": 0}, timeout=5)
+        updates = r.json().get("result", [])
+        if not updates:
+            return
+
+        offset = None
+        for update in updates:
+            offset = update["update_id"] + 1
+            msg     = update.get("message", {})
+            text    = msg.get("text", "").strip().lower()
+            chat_id = str(msg.get("chat", {}).get("id", ""))
+
+            if text in ("/status", "status", "s"):
+                stats = load_stats()
+
+                # Format last_run time
+                if stats["last_run"]:
+                    last = stats["last_run"].strftime("%Y-%m-%d %H:%M UTC")
+                else:
+                    last = "not yet"
+
+                # Count total seen jobs
+                with get_db() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute("SELECT COUNT(*) FROM seen_jobs")
+                        total_seen = cur.fetchone()[0]
+
+                reply = (
+                    f"✅ <b>Watcher is alive!</b>\n\n"
+                    f"📊 Jobs scanned (all time): <b>{stats['jobs_checked']}</b>\n"
+                    f"🚨 Matches sent (all time): <b>{stats['jobs_notified']}</b>\n"
+                    f"🗂 Jobs in database: <b>{total_seen}</b>\n"
+                    f"🔁 Total runs: <b>{stats['total_runs']}</b>\n"
+                    f"🕐 Last run: <b>{last}</b>\n"
+                    f"⏱ Runs every 5 min via GitHub Actions\n"
+                    f"📍 Watching: Egypt | .NET & C# only"
+                )
+                send_telegram(reply, chat_id=chat_id)
+                print(f"  [Telegram] Replied to /status for chat {chat_id}")
+
+        # Acknowledge all updates so they don't repeat next run
+        if offset:
+            requests.get(
+                url,
+                params={"offset": offset, "timeout": 0},
+                timeout=5
+            )
+
+    except Exception as e:
+        print(f"[Telegram command check error] {e}")
 
 
 # ── LinkedIn scraping ─────────────────────────────────────────
@@ -228,7 +301,6 @@ def get_job_description(job_id):
 
 
 def clean_description(text):
-    """Strip URLs so domain extensions like .net inside links don't trigger keyword matches."""
     return " ".join(w for w in text.split() if "://" not in w and not w.startswith("www."))
 
 
@@ -237,11 +309,6 @@ def is_spam_description(description):
 
 
 def is_egypt_job(job):
-    """
-    Validates that the job is actually located in Egypt.
-    LinkedIn's guest API injects promoted listings that ignore the location
-    parameter, so we must check the scraped location field ourselves.
-    """
     loc = job["location"].lower()
     return any(term in loc for term in EGYPT_LOCATION_TERMS)
 
@@ -250,19 +317,14 @@ def job_matches(job, description):
     title    = job["title"].lower()
     combined = (title + " " + clean_description(description)).lower()
 
-    # Skip internships / training programs entirely
     if any(kw in title for kw in INTERNSHIP_KEYWORDS):
         return False
-
-    # Must be a relevant role by title
     if not any(kw in title for kw in TITLE_KEYWORDS):
         return False
-
-    # Must mention .NET or C# somewhere in title or description
     return any(kw in combined for kw in KEYWORDS_REQUIRED)
 
 
-# ── Main loop ─────────────────────────────────────────────────
+# ── Main check ────────────────────────────────────────────────
 
 def check_jobs(silent=False):
     timestamp = datetime.now().strftime("%H:%M:%S")
@@ -282,51 +344,49 @@ def check_jobs(silent=False):
 
     print(f"  {len(all_jobs)} recent listing(s) found.")
 
-    new_jobs_found = False
+    new_ids        = []
+    jobs_checked   = 0
+    jobs_notified  = 0
 
     for job_id, job in all_jobs.items():
         if job_id in seen:
             continue
 
         seen.add(job_id)
-        new_jobs_found = True
+        new_ids.append(job_id)
 
         if silent:
             print(f"  (seed) {job['title']} @ {job['company']}")
             continue
 
-        # Block known spammy companies before any HTTP call
         if job["company"].strip().lower() in BLOCKED_COMPANIES:
             print(f"  ✗ Blocked company: {job['company']} — {job['title']}")
             continue
 
-        title_lower = job["title"].lower()
-
-        # Reject jobs LinkedIn served outside Egypt (promoted listings bypass
-        # the location filter on LinkedIn's side — we enforce it ourselves)
         if not is_egypt_job(job):
             print(f"  ✗ Location skip: {job['title']} @ {job['company']} ({job['location']})")
             continue
 
-        # Skip internships immediately, no HTTP call needed
+        title_lower = job["title"].lower()
+
         if any(kw in title_lower for kw in INTERNSHIP_KEYWORDS):
             print(f"  ✗ Internship skip: {job['title']}")
             continue
 
-        # Skip irrelevant titles without making any HTTP call
         if not any(kw in title_lower for kw in TITLE_KEYWORDS):
             print(f"  ✗ Title skip: {job['title']}")
             continue
 
+        jobs_checked += 1
         description = get_job_description(job_id)
         time.sleep(1.5)
 
-        # Block spam aggregators by description fingerprint
         if is_spam_description(description):
             print(f"  ✗ Blocked spam: {job['title']} @ {job['company']}")
             continue
 
         if job_matches(job, description):
+            jobs_notified += 1
             msg = (
                 f"🚨 <b>New .NET / C# Job in Egypt!</b>\n\n"
                 f"📌 <b>{job['title']}</b>\n"
@@ -340,18 +400,36 @@ def check_jobs(silent=False):
         else:
             print(f"  ✗ No match: {job['title']}")
 
-    if new_jobs_found:
-        save_seen_jobs(seen)
+    if new_ids:
+        save_seen_jobs(new_ids)
     else:
         print("  No new jobs this cycle.")
 
+    return jobs_checked, jobs_notified
 
+
+# ── Entry point ───────────────────────────────────────────────
 
 if __name__ == "__main__":
     print("LinkedIn Job Watcher — Egypt | .NET & C# jobs only")
     print("Mode: GitHub Actions + Neon (single run)\n")
 
+    # Check for /status or other Telegram commands first
+    handle_telegram_commands()
+
     first_run = (load_seen_jobs() == set())
-    check_jobs(silent=first_run)
+    jobs_checked, jobs_notified = check_jobs(silent=first_run)
+
+    # Save stats to Neon (skip on first seed run)
+    if not first_run:
+        save_stats(jobs_checked, jobs_notified)
+
+    # Hourly heartbeat so you know it's alive without asking
+    if datetime.now().minute < 5:
+        send_telegram(
+            "🟢 <b>Watcher heartbeat</b>\n"
+            "📍 Still running — Egypt .NET jobs every 5 min\n"
+            "💬 Send /status for full stats"
+        )
 
     print("Run complete.")
